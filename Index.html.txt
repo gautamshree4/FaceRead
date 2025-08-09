@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover" />
+  <title>Face Reading — Web Demo</title>
+  <style>
+    html,body { height:100%; margin:0; background:#111; color:#fff; font-family:system-ui, -apple-system, sans-serif;}
+    #app { height:100%; display:flex; flex-direction:column; align-items:center; justify-content:flex-start; gap:10px; padding:12px;}
+    #videoWrap { position:relative; width: min(960px, 98vw); aspect-ratio: 3/4; background:#000; border-radius:12px; overflow:hidden; }
+    video#cam { width:100%; height:100%; object-fit:cover; transform:scaleX(-1); } /* mirror front camera */
+    canvas#overlay { position:absolute; left:0; top:0; width:100%; height:100%; pointer-events:none; transform:scaleX(-1); } /* mirror to match video */
+    .controls { display:flex; gap:10px; align-items:center; }
+    button { background:#1f2937; color:#fff; border:0; padding:10px 14px; border-radius:8px; font-weight:600; }
+    #reading { background:rgba(0,0,0,0.5); padding:8px 12px; border-radius:10px; font-size:16px; max-width:98vw; text-align:center;}
+  </style>
+</head>
+<body>
+  <div id="app">
+    <h2>Face Reading — Web Demo</h2>
+    <div id="videoWrap">
+      <video id="cam" autoplay playsinline muted></video>
+      <canvas id="overlay"></canvas>
+    </div>
+
+    <div class="controls">
+      <button id="snapBtn">Capture & Share</button>
+      <button id="toggleBtn">Pause</button>
+      <div id="reading">Looking for your face…</div>
+    </div>
+
+    <small style="opacity:0.7; max-width:90vw; text-align:center;">
+      Processing happens in-browser. For entertainment only — no personal inferences.
+    </small>
+  </div>
+
+  <!-- MediaPipe FaceMesh (via CDN) -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/facemesh@0.0.7/facemesh.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-core@4.0.0/dist/tf-core.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-converter@4.0.0/dist/tf-converter.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgl@4.0.0/dist/tf-backend-webgl.min.js"></script>
+
+  <script>
+  (async ()=>{
+
+    const video = document.getElementById('cam');
+    const canvas = document.getElementById('overlay');
+    const ctx = canvas.getContext('2d');
+    const readingEl = document.getElementById('reading');
+    const snapBtn = document.getElementById('snapBtn');
+    const toggleBtn = document.getElementById('toggleBtn');
+
+    // set canvas size to match video element
+    function resizeCanvas() {
+      const rect = video.getBoundingClientRect();
+      canvas.width = rect.width * devicePixelRatio;
+      canvas.height = rect.height * devicePixelRatio;
+      ctx.scale(devicePixelRatio, devicePixelRatio);
+    }
+
+    // request front camera
+    async function startCamera() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 1700 } },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+        resizeCanvas();
+      } catch (e) {
+        alert('Camera permission denied or not available. ' + e.message);
+      }
+    }
+
+    await startCamera();
+
+    // Load MediaPipe facemesh model (via npm/ CDN wrapper)
+    // We'll use the TensorFlow facemesh model (tfjs + facemesh) available via @tensorflow-models? 
+    // For reliability we use facemesh via @tensorflow-models (uses face-landmarks-detection)
+    // We'll try to load face-landmarks-detection as a fallback if mediapipe wrapper not available.
+
+    // Use the official tfjs face-landmarks-detection model
+    const fld = await import('https://cdn.jsdelivr.net/npm/@tensorflow-models/face-landmarks-detection@1.0.2/dist/face-landmarks-detection.min.js');
+    await tf.setBackend('webgl');
+    const model = await fld.load(fld.SupportedPackages.mediapipeFacemesh, {maxFaces:1});
+
+    let running = true;
+
+    // smoothing helper (exponential moving average)
+    let smoothed = null;
+    const alpha = 0.25;
+
+    async function onFrame() {
+      if (!running) { requestAnimationFrame(onFrame); return; }
+      if (video.readyState < 2) { requestAnimationFrame(onFrame); return; }
+
+      const predictions = await model.estimateFaces({input: video, returnTensors: false, flipHorizontal: true, predictIrises: false});
+
+      // clear canvas
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      // scale context to element size (we scaled canvas by DPR earlier)
+      const rect = video.getBoundingClientRect();
+      const W = rect.width, H = rect.height;
+
+      if (predictions && predictions.length > 0) {
+        const face = predictions[0];
+        const keypoints = face.scaledMesh; // array of [x,y,z] points in pixel coords relative to video element
+        // compute eye centers (average of landmark indices around eyes)
+        // left eye approximate indices (33..133 region), right eye (263..362) — we'll average a few reliable points
+        function avg(indices) {
+          let sx=0, sy=0;
+          indices.forEach(i => { sx += keypoints[i][0]; sy += keypoints[i][1]; });
+          return { x: sx/indices.length, y: sy/indices.length };
+        }
+        const leftEye = avg([33, 133, 160, 159, 158]);   // approximate
+        const rightEye = avg([362, 263, 387, 386, 385]); // approximate
+
+        const center = { x: (leftEye.x + rightEye.x)/2, y: (leftEye.y + rightEye.y)/2 };
+        const dx = rightEye.x - leftEye.x;
+        const dy = rightEye.y - leftEye.y;
+        const eyeDistance = Math.hypot(dx,dy);
+        const angle = Math.atan2(dy,dx);
+
+        const target = { x: center.x, y: center.y, w: eyeDistance*2.6, h: eyeDistance*1.0, rot: angle };
+
+        if (!smoothed) smoothed = target;
+        else {
+          smoothed.x = smoothed.x*(1-alpha) + target.x*alpha;
+          smoothed.y = smoothed.y*(1-alpha) + target.y*alpha;
+          smoothed.w = smoothed.w*(1-alpha) + target.w*alpha;
+          smoothed.h = smoothed.h*(1-alpha) + target.h*alpha;
+          smoothed.rot = smoothed.rot*(1-alpha) + target.rot*alpha;
+        }
+
+        // draw sunglasses style rectangle (simple, no image) — you can replace with an image drawing
+        ctx.save();
+        ctx.translate(smoothed.x, smoothed.y);
+        ctx.rotate(smoothed.rot);
+        ctx.fillStyle = 'rgba(0,0,0,0.6)';
+        ctx.fillRect(-smoothed.w/2, -smoothed.h/2, smoothed.w, smoothed.h);
+        // draw left lens highlight
+        ctx.fillStyle = 'rgba(255,255,255,0.08)';
+        ctx.fillRect(-smoothed.w/2 + smoothed.w*0.08, -smoothed.h/2 + smoothed.h*0.12, smoothed.w*0.36, smoothed.h*0.6);
+        ctx.fillRect(-smoothed.w/2 + smoothed.w*0.56, -smoothed.h/2 + smoothed.h*0.12, smoothed.w*0.36, smoothed.h*0.6);
+        ctx.restore();
+
+        // Draw small landmarks for fun (optional)
+        ctx.fillStyle = '#00FFBB';
+        for (let i=0;i<keypoints.length;i+=15) {
+          ctx.beginPath();
+          ctx.arc(keypoints[i][0], keypoints[i][1], 1.6, 0, Math.PI*2);
+          ctx.fill();
+        }
+
+        // simple entertaining text mapping
+        let fun = 'Playful spirit';
+        if (eyeDistance > 55) fun = 'Bold & expressive';
+        else if (eyeDistance < 35) fun = 'Mischievous glint';
+        readingEl.textContent = 'Your face reads: ' + fun;
+
+      } else {
+        readingEl.textContent = 'No face found — position your face in the camera';
+      }
+
+      requestAnimationFrame(onFrame);
+    }
+
+    onFrame();
+
+    // capture & share
+    snapBtn.addEventListener('click', async ()=>{
+      // draw current frame + overlay to an offscreen canvas and get blob
+      const rect = video.getBoundingClientRect();
+      const tmp = document.createElement('canvas');
+      tmp.width = rect.width * devicePixelRatio;
+      tmp.height = rect.height * devicePixelRatio;
+      const tctx = tmp.getContext('2d');
+      // draw video frame
+      tctx.scale(devicePixelRatio, devicePixelRatio);
+      tctx.translate(rect.width, 0); // because video is mirrored on screen
+      tctx.scale(-1,1);
+      tctx.drawImage(video, 0, 0, rect.width, rect.height);
+      // draw overlay (already mirrored)
+      tctx.drawImage(canvas, 0, 0, rect.width, rect.height);
+
+      tmp.toBlob(async (blob)=>{
+        if (!blob) return;
+        const file = new File([blob], 'faceread.png', { type: 'image/png' });
+
+        // try Web Share API
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          try {
+            await navigator.share({ files: [file], title: 'My Face Reading', text: readingEl.textContent });
+            return;
+          } catch (e) {
+            console.warn('Web Share failed', e);
+          }
+        }
+
+        // fallback: download
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'faceread.png';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(()=>URL.revokeObjectURL(url), 1500);
+      }, 'image/png');
+    });
+
+    // pause / resume
+    toggleBtn.addEventListener('click', ()=> {
+      running = !running;
+      toggleBtn.textContent = running ? 'Pause' : 'Resume';
+    });
+
+    // resize observer to handle rotation / layout changes
+    const ro = new ResizeObserver(()=>resizeCanvas());
+    ro.observe(video);
+
+  })();
+  </script>
+</body>
+</html>
